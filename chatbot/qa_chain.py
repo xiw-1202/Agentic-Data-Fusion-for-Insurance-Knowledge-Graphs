@@ -16,8 +16,9 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any, Iterator
 
-import anthropic
 from langchain_neo4j import Neo4jGraph
+from langchain_ollama import ChatOllama
+from langchain_core.messages import SystemMessage, HumanMessage
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
@@ -107,8 +108,16 @@ How to pick the viz.type:
 Only fill fields relevant to the chosen viz.type. Return JSON only — no markdown fences.
 """
 
-CYPHER_MODEL = "claude-sonnet-4-6"
-ANSWER_MODEL = "claude-sonnet-4-6"
+def _get_llm(json_mode: bool = False) -> ChatOllama:
+    kwargs: dict = dict(
+        model=config.CHATBOT_MODEL,
+        base_url=config.CHATBOT_BASE_URL,
+        temperature=0,
+    )
+    if json_mode:
+        kwargs["format"] = "json"
+    return ChatOllama(**kwargs)
+
 
 VALID_VIZ = {"table", "bar", "line", "pie", "scalar", "graph", "text"}
 
@@ -136,10 +145,6 @@ class QAResult:
     viz: Viz = field(default_factory=Viz)
     guardrail_ok: bool = True
     guardrail_reason: str = "ok"
-
-
-def _client() -> anthropic.Anthropic:
-    return anthropic.Anthropic()
 
 
 def _extract_cypher(text: str) -> str:
@@ -224,28 +229,17 @@ def build_schema_prefix(graph: Neo4jGraph) -> str:
 
 
 def generate_cypher(
-    client: anthropic.Anthropic,
     schema_prefix: str,
     question: str,
 ) -> str:
-    resp = client.messages.create(
-        model=CYPHER_MODEL,
-        max_tokens=600,
-        system=[
-            {"type": "text", "text": CYPHER_SYSTEM},
-            {
-                "type": "text",
-                "text": schema_prefix,
-                "cache_control": {"type": "ephemeral"},
-            },
-        ],
-        messages=[{"role": "user", "content": f"Question: {question}"}],
-    )
-    return _extract_cypher(resp.content[0].text)
+    resp = _get_llm().invoke([
+        SystemMessage(content=CYPHER_SYSTEM + "\n\n" + schema_prefix),
+        HumanMessage(content=f"Question: {question}"),
+    ])
+    return _extract_cypher(resp.content)
 
 
 def interpret_result(
-    client: anthropic.Anthropic,
     question: str,
     cypher: str,
     rows: list[dict[str, Any]],
@@ -259,13 +253,11 @@ def interpret_result(
         f"Row count: {len(rows)}\n"
         f"Rows (first 30):\n{json.dumps(rows_snippet, default=str)}"
     )
-    resp = client.messages.create(
-        model=ANSWER_MODEL,
-        max_tokens=800,
-        system=ANSWER_SYSTEM,
-        messages=[{"role": "user", "content": user_payload}],
-    )
-    return _extract_json(resp.content[0].text)
+    resp = _get_llm(json_mode=True).invoke([
+        SystemMessage(content=ANSWER_SYSTEM),
+        HumanMessage(content=user_payload),
+    ])
+    return _extract_json(resp.content)
 
 
 def _coerce_viz(raw: dict[str, Any], rows: list[dict[str, Any]]) -> Viz:
@@ -314,11 +306,11 @@ def ask(
         username=config.NEO4J_USERNAME,
         password=config.NEO4J_PASSWORD,
         database=config.NEO4J_DATABASE,
+        refresh_schema=False,
     )
     prefix = schema_prefix or build_schema_prefix(graph)
-    client = _client()
 
-    raw_cypher = generate_cypher(client, prefix, question)
+    raw_cypher = generate_cypher(prefix, question)
     if raw_cypher.strip() == "-- UNANSWERABLE":
         return QAResult(
             question=question,
@@ -356,7 +348,7 @@ def ask(
         )
 
     try:
-        interpretation = interpret_result(client, question, safe_cypher, rows)
+        interpretation = interpret_result(question, safe_cypher, rows)
     except (ValueError, json.JSONDecodeError) as e:
         return QAResult(
             question=question,
@@ -392,17 +384,12 @@ Return JSON only:
 """
 
 
-def plan_query(client: anthropic.Anthropic, schema_prefix: str, question: str) -> dict[str, Any]:
-    resp = client.messages.create(
-        model=CYPHER_MODEL,
-        max_tokens=400,
-        system=[
-            {"type": "text", "text": PLAN_SYSTEM},
-            {"type": "text", "text": schema_prefix, "cache_control": {"type": "ephemeral"}},
-        ],
-        messages=[{"role": "user", "content": question}],
-    )
-    return _extract_json(resp.content[0].text)
+def plan_query(schema_prefix: str, question: str) -> dict[str, Any]:
+    resp = _get_llm(json_mode=True).invoke([
+        SystemMessage(content=PLAN_SYSTEM + "\n\n" + schema_prefix),
+        HumanMessage(content=question),
+    ])
+    return _extract_json(resp.content)
 
 
 def ask_stream(
@@ -410,8 +397,6 @@ def ask_stream(
     graph: Neo4jGraph,
     schema_prefix: str,
 ) -> Iterator[Step]:
-    client = _client()
-
     cls = classify_question(question, schema_prefix)
     yield Step(
         name="classify",
@@ -429,7 +414,7 @@ def ask_stream(
             payload={"rows": kg_ctx.get("triples", []),
                      "chunks": kg_ctx.get("chunks", [])},
         )
-        reasoning = reason_open(client, schema_prefix, question, kg_ctx)
+        reasoning = reason_open(schema_prefix, question, kg_ctx)
         yield Step(name="interpret", title="Open-question reasoning", payload=reasoning)
 
         # Provenance: ONLY the chunks we actually fed into the LLM —
@@ -492,9 +477,9 @@ def ask_stream(
                             "classes_used": []})
         raw_cypher = matched["cypher"]
     else:
-        plan = plan_query(client, schema_prefix, question)
+        plan = plan_query(schema_prefix, question)
         yield Step(name="plan", title="Query plan", payload=plan)
-        raw_cypher = generate_cypher(client, schema_prefix, question)
+        raw_cypher = generate_cypher(schema_prefix, question)
     ok, reason = is_read_only(raw_cypher)
     if not ok:
         yield Step(name="cypher", title="Cypher rejected", payload={"cypher": raw_cypher},
@@ -512,7 +497,7 @@ def ask_stream(
         })
         return
 
-    interp = interpret_result(client, question, safe_cypher, rows)
+    interp = interpret_result(question, safe_cypher, rows)
     yield Step(name="interpret", title="Interpretation", payload=interp)
 
     sources = fetch_provenance(graph, rows)
@@ -818,7 +803,6 @@ def _format_kg_context(kg_context: dict[str, list[dict[str, Any]]]) -> str:
 
 
 def reason_open(
-    client: anthropic.Anthropic,
     schema_prefix: str,
     question: str,
     kg_context: dict[str, list[dict[str, Any]]] | list[dict[str, Any]],
@@ -831,17 +815,8 @@ def reason_open(
     body = _format_kg_context(kg_context)
     payload = f"Question: {question}\n\n{body}"
 
-    resp = client.messages.create(
-        model=ANSWER_MODEL,
-        # Bumped from 700 to 1500 because hybrid GraphRAG payloads
-        # (triples + chunk-text) push the model toward longer answers
-        # that quote source language.  At 700 the JSON could be cut
-        # mid-string and crash _extract_json.
-        max_tokens=1500,
-        system=[
-            {"type": "text", "text": OPEN_SYSTEM},
-            {"type": "text", "text": schema_prefix, "cache_control": {"type": "ephemeral"}},
-        ],
-        messages=[{"role": "user", "content": payload}],
-    )
-    return _extract_json(resp.content[0].text)
+    resp = _get_llm(json_mode=True).invoke([
+        SystemMessage(content=OPEN_SYSTEM + "\n\n" + schema_prefix),
+        HumanMessage(content=payload),
+    ])
+    return _extract_json(resp.content)

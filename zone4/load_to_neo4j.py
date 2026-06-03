@@ -41,8 +41,12 @@ def _sanitize_label(label: str) -> str:
 
 
 def _find_one(results_dir: Path, pattern: str) -> Path | None:
-    matches = sorted(glob.glob(str(results_dir / pattern)))
-    return Path(matches[-1]) if matches else None
+    # Check flat results_dir first, then svloi/ subdirectory
+    for search_dir in (results_dir, results_dir / "svloi"):
+        matches = sorted(glob.glob(str(search_dir / pattern)))
+        if matches:
+            return Path(matches[-1])
+    return None
 
 
 def _load_artifacts(results_dir: Path) -> tuple[dict, dict, dict]:
@@ -247,7 +251,7 @@ def _write_classes(graph: Neo4jGraph, svloi: dict) -> dict[str, int]:
     sub_edges = [
         {"child": _sanitize_label(h["child"]), "parent": _sanitize_label(h["parent"])}
         for h in hierarchy
-        if h.get("type") == "SUBCLASS_OF" and h.get("child") and h.get("parent")
+        if h.get("child") and h.get("parent")
     ]
     if sub_edges:
         graph.query(
@@ -405,6 +409,7 @@ def load(
         username=config.NEO4J_USERNAME,
         password=config.NEO4J_PASSWORD,
         database=config.NEO4J_DATABASE,
+        refresh_schema=False,
     )
 
     if wipe:

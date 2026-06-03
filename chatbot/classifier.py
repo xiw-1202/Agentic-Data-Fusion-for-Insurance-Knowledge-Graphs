@@ -5,9 +5,12 @@ import re
 from dataclasses import dataclass
 from enum import Enum
 
-import anthropic
-
-CLASSIFIER_MODEL = "claude-sonnet-4-6"
+import sys
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import config
+from langchain_ollama import ChatOllama
+from langchain_core.messages import SystemMessage, HumanMessage
 
 CLASSIFIER_SYSTEM = """You triage user questions for an insurance knowledge-graph chatbot.
 
@@ -60,8 +63,13 @@ class Classification:
     confidence: float
 
 
-def _client() -> anthropic.Anthropic:
-    return anthropic.Anthropic()
+def _get_llm() -> ChatOllama:
+    return ChatOllama(
+        model=config.CHATBOT_MODEL,
+        base_url=config.CHATBOT_BASE_URL,
+        temperature=0,
+        format="json",
+    )
 
 
 _DOMAIN_NOUNS = frozenset({
@@ -95,16 +103,11 @@ def _looks_factually_answerable(question: str) -> bool:
 
 
 def classify_question(question: str, schema_prefix: str) -> Classification:
-    resp = _client().messages.create(
-        model=CLASSIFIER_MODEL,
-        max_tokens=200,
-        system=[
-            {"type": "text", "text": CLASSIFIER_SYSTEM},
-            {"type": "text", "text": schema_prefix, "cache_control": {"type": "ephemeral"}},
-        ],
-        messages=[{"role": "user", "content": question}],
-    )
-    text = resp.content[0].text
+    resp = _get_llm().invoke([
+        SystemMessage(content=CLASSIFIER_SYSTEM + "\n\n" + schema_prefix),
+        HumanMessage(content=question),
+    ])
+    text = resp.content
     m = re.search(r"\{.*\}", text, flags=re.S)
     if not m:
         return Classification(QuestionKind.NEEDS_CLARIFICATION, "classifier returned no JSON", 0.0)

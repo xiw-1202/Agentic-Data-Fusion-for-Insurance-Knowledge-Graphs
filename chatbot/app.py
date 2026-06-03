@@ -10,6 +10,7 @@ import os
 import sys
 
 import streamlit as st
+from neo4j import GraphDatabase
 from langchain_neo4j import Neo4jGraph
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -22,21 +23,36 @@ from chatbot.render import render, render_sources
 
 st.set_page_config(page_title="SEAF-KG Chatbot", layout="wide")
 
-st.title("SEAF-KG — Emory Insurance KG Chatbot")
-st.caption(
-    "Ask questions in English. Claude reasons about your intent, writes Cypher "
-    "against the induced ontology, runs it on Neo4j, and picks the best way to "
-    "present the answer (table, bar, pie, graph, …)."
-)
+
+@st.cache_data(ttl=60, show_spinner=False)
+def get_available_databases() -> list[str]:
+    """Query Neo4j system database for online user databases."""
+    try:
+        driver = GraphDatabase.driver(
+            config.NEO4J_URI,
+            auth=(config.NEO4J_USERNAME, config.NEO4J_PASSWORD),
+        )
+        with driver.session(database="system") as session:
+            result = session.run(
+                "SHOW DATABASES YIELD name, type, currentStatus "
+                "WHERE type = 'standard' AND currentStatus = 'online' "
+                "RETURN name ORDER BY name"
+            )
+            databases = [record["name"] for record in result]
+        driver.close()
+        return databases if databases else [config.NEO4J_DATABASE]
+    except Exception:
+        return [config.NEO4J_DATABASE]
 
 
 @st.cache_resource(show_spinner="Connecting to Neo4j...")
-def get_graph() -> Neo4jGraph:
+def get_graph(database: str) -> Neo4jGraph:
     return Neo4jGraph(
         url=config.NEO4J_URI,
         username=config.NEO4J_USERNAME,
         password=config.NEO4J_PASSWORD,
-        database=config.NEO4J_DATABASE,
+        database=database,
+        refresh_schema=False,
     )
 
 
@@ -45,12 +61,27 @@ def get_schema_prefix(_graph: Neo4jGraph) -> str:
     return build_schema_prefix(_graph)
 
 
-graph = get_graph()
+available_dbs = get_available_databases()
+_default_idx = available_dbs.index(config.NEO4J_DATABASE) if config.NEO4J_DATABASE in available_dbs else 0
+selected_db = st.sidebar.selectbox(
+    "Dataset",
+    options=available_dbs,
+    index=_default_idx,
+)
+
+graph = get_graph(selected_db)
 schema_prefix = get_schema_prefix(graph)
+
+st.title("SEAF-KG — Insurance KG Chatbot")
+st.caption(
+    "Ask questions in English. The LLM reasons about your intent, writes Cypher "
+    "against the induced ontology, runs it on Neo4j, and picks the best way to "
+    "present the answer (table, bar, pie, graph, …)."
+)
 
 with st.sidebar:
     st.header("Target KG")
-    st.code(f"{config.NEO4J_URI}\ndb: {config.NEO4J_DATABASE}", language="text")
+    st.code(f"{config.NEO4J_URI}\ndb: {selected_db}", language="text")
 
     counts = graph.query(
         """
